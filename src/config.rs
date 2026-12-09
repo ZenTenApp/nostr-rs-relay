@@ -288,13 +288,40 @@ pub struct ExpirationConfig {
 }
 
 impl ExpirationConfig {
-    /// Parse expiration from string ("never", "1h", "30m", etc.)
-    pub fn from_str(s: &str) -> Self {
+    /// No expiration ("never").
+    pub fn never() -> Self {
+        ExpirationConfig { duration: None }
+    }
+
+    /// Parse expiration from string ("never", "1h", "30m", "30d", etc.).
+    ///
+    /// Strict: an unparseable or zero duration is an error rather than being
+    /// silently treated as "never", because `expiration` drives hard deletes
+    /// and a typo must not quietly disable a retention policy.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
         if s == "never" {
-            ExpirationConfig { duration: None }
-        } else {
-            ExpirationConfig {
-                duration: parse_duration::parse(s).ok(),
+            return Ok(Self::never());
+        }
+        let duration = parse_duration::parse(s)
+            .map_err(|e| format!("invalid duration {s:?}: {e}"))?;
+        if duration.is_zero() {
+            return Err(format!("duration {s:?} must be greater than zero"));
+        }
+        Ok(ExpirationConfig {
+            duration: Some(duration),
+        })
+    }
+
+    /// Parse an optional JSON field (absent means "never"; non-strings are errors).
+    fn from_json_field(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<Self, String> {
+        match obj.get(key) {
+            None => Ok(Self::never()),
+            Some(v) => {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| format!("{key} must be a duration string such as \"30d\" or \"never\""))?;
+                Self::parse(s).map_err(|e| format!("{key}: {e}"))
             }
         }
     }
@@ -553,7 +580,8 @@ impl KindFilters {
                 .get(&kind_str)
                 .ok_or_else(|| format!("Missing configuration for kind {}", kind_str))?;
 
-            let config = KindFilterConfig::from_json_value(kind_config)?;
+            let config = KindFilterConfig::from_json_value(kind_config)
+                .map_err(|e| format!("kind {kind_str}: {e}"))?;
             filters.insert(kind, config);
         }
 
@@ -564,6 +592,20 @@ impl KindFilters {
             errors,
             filters,
         })
+    }
+}
+
+impl KindFilters {
+    /// Per-kind retention periods: every kind whose `expiration` is set, sorted
+    /// by kind. Events of these kinds older than the period are hard-deleted.
+    pub fn retention_policies(&self) -> Vec<(u64, Duration)> {
+        let mut policies: Vec<(u64, Duration)> = self
+            .filters
+            .iter()
+            .filter_map(|(kind, cfg)| cfg.expiration.duration.map(|d| (*kind, d)))
+            .collect();
+        policies.sort_by_key(|(kind, _)| *kind);
+        policies
     }
 }
 
@@ -641,17 +683,8 @@ impl KindFilterConfig {
             .and_then(|v| v.as_str())
             .and_then(|s| RateLimitConfig::from_str(s));
 
-        let expiration: ExpirationConfig = obj
-            .get("expiration")
-            .and_then(|v| v.as_str())
-            .map(|s| ExpirationConfig::from_str(s))
-            .unwrap_or_else(|| ExpirationConfig::from_str("never"));
-
-        let max_expiration: ExpirationConfig = obj
-            .get("max_expiration")
-            .and_then(|v| v.as_str())
-            .map(|s| ExpirationConfig::from_str(s))
-            .unwrap_or_else(|| ExpirationConfig::from_str("never"));
+        let expiration = ExpirationConfig::from_json_field(obj, "expiration")?;
+        let max_expiration = ExpirationConfig::from_json_field(obj, "max_expiration")?;
 
         let d_tag: TagRequirement = obj
             .get("d_tag")
@@ -867,6 +900,9 @@ impl Settings {
                             if config.read.is_some() {
                                 parts.push("read".to_string());
                             }
+                            if let Some(d) = config.expiration.duration {
+                                parts.push(format!("retention: {}s", d.as_secs()));
+                            }
                             eprintln!("[Config]     Kind {}: {}", kind, parts.join(", "));
                         }
                     } else {
@@ -875,9 +911,12 @@ impl Settings {
                     settings.kind_filters = kind_filters;
                 }
                 Err(e) => {
-                    eprintln!("[Config] Error: Failed to load kind filters from {}: {}", resolved_path, e);
-                    eprintln!("[Config] Kind filtering will be disabled. All kinds will be allowed.");
-                    settings.kind_filters = KindFilters::new();
+                    // Fail closed: running with filtering (and retention)
+                    // silently disabled would accept every kind and stop
+                    // purging data, which nobody would notice.
+                    return Err(ConfigError::Message(format!(
+                        "failed to load kind filters from {resolved_path}: {e}"
+                    )));
                 }
             }
         } else {
@@ -1027,6 +1066,58 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expiration_parses_durations_and_never() {
+        let cfg = KindFilterConfig::from_json_value(&serde_json::json!({"expiration": "30d"})).unwrap();
+        assert_eq!(cfg.expiration.duration, Some(Duration::from_secs(30 * 86_400)));
+        let cfg = KindFilterConfig::from_json_value(&serde_json::json!({"expiration": "30 days"})).unwrap();
+        assert_eq!(cfg.expiration.duration, Some(Duration::from_secs(30 * 86_400)));
+        let cfg = KindFilterConfig::from_json_value(&serde_json::json!({"expiration": "never"})).unwrap();
+        assert_eq!(cfg.expiration.duration, None);
+        let cfg = KindFilterConfig::from_json_value(&serde_json::json!({})).unwrap();
+        assert_eq!(cfg.expiration.duration, None);
+    }
+
+    #[test]
+    fn expiration_rejects_invalid_values() {
+        for bad in [
+            serde_json::json!({"expiration": "thirty days"}),
+            serde_json::json!({"expiration": "0s"}),
+            serde_json::json!({"expiration": 30}),
+            serde_json::json!({"max_expiration": "75 hourz"}),
+        ] {
+            assert!(KindFilterConfig::from_json_value(&bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn retention_policies_lists_kinds_with_expiration() {
+        let mut filters = KindFilters::new();
+        for (kind, json) in [
+            (4, serde_json::json!({"expiration": "30d"})),
+            (1, serde_json::json!({"expiration": "7d"})),
+            (0, serde_json::json!({})),
+        ] {
+            filters.filters.insert(kind, KindFilterConfig::from_json_value(&json).unwrap());
+        }
+        assert_eq!(
+            filters.retention_policies(),
+            vec![
+                (1, Duration::from_secs(7 * 86_400)),
+                (4, Duration::from_secs(30 * 86_400)),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_from_file_reports_kind_for_invalid_expiration() {
+        let path = std::env::temp_dir().join(format!("kinds-invalid-{}.json", std::process::id()));
+        std::fs::write(&path, r#"{"4": {"expiration": "1 fortnightz"}}"#).unwrap();
+        let err = KindFilters::load_from_file(path.to_str().unwrap()).unwrap_err();
+        std::fs::remove_file(&path).ok();
+        assert!(err.contains("kind 4") && err.contains("expiration"), "{err}");
+    }
 
     #[test]
     fn parse_kind_config_with_new_fields() {

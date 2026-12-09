@@ -3,7 +3,7 @@
     "whitelist": [4]
   },
   "4": {
-    "description": "Private kind-4 DMs: privileged, expiring, authenticated, rate-limited",
+    "description": "Private kind-4 DMs: privileged, authenticated, rate-limited, deleted after 30 days",
 
     "write": { "allow": "*" },
 
@@ -15,10 +15,9 @@
     "require_auth": true,
 
     "max_size": "4KB",
-    "max_expiration": "75h",
+    "expiration": "30d",
 
     "p_tag": "hex",
-    "required_tags": ["expiration", "client"],
 
     "rate_limits": [
       { "limit": 100,  "window": "1h", "scope": "npub" },
@@ -38,7 +37,7 @@
       "max_size": "blocked: event exceeds size limit ({size} > {limit})",
       "missing_tag": "invalid: missing required tag: {tag}",
       "p_tag": "invalid: p tag requirement not met",
-      "expiration": "blocked: expiration exceeds max_expiry_duration",
+      "expired": "blocked: event is older than this relay's 30-day retention for DMs",
       "rate_limited": "rate-limited: rate limit exceeded for this kind",
       "tag_limits": "invalid: {detail}"
     }

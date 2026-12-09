@@ -48,6 +48,8 @@ pub struct SqliteRepo {
     checkpoint_in_progress: Arc<Mutex<u64>>,
     /// Flag to limit writer concurrency
     write_in_progress: Arc<Mutex<u64>>,
+    /// Per-kind retention periods (kind, period) from the kind filters
+    retention: Vec<(u64, Duration)>,
     /// Semaphore for readers to acquire blocking threads
     reader_threads_ready: Arc<Semaphore>,
 }
@@ -98,6 +100,7 @@ impl SqliteRepo {
             checkpoint_in_progress,
             write_in_progress,
             reader_threads_ready,
+            retention: settings.kind_filters.retention_policies(),
         }
     }
 
@@ -256,10 +259,18 @@ impl NostrRepo for SqliteRepo {
             self.checkpoint_in_progress.clone(),
         )
         .await?;
+        for (kind, period) in &self.retention {
+            info!(
+                "retention policy: kind {} events are deleted {}s after created_at",
+                kind,
+                period.as_secs()
+            );
+        }
         cleanup_expired(
             self.maint_pool.clone(),
             Duration::from_secs(600),
             self.write_in_progress.clone(),
+            self.retention.clone(),
         )
         .await
     }
@@ -1183,11 +1194,13 @@ async fn cleanup_expired(
     pool: SqlitePool,
     frequency: Duration,
     write_in_progress: Arc<Mutex<u64>>,
+    retention: Vec<(u64, Duration)>,
 ) -> Result<()> {
     tokio::task::spawn(async move {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(frequency) => {
+                    purge_past_retention(&pool, &write_in_progress, &retention).await;
                     if let Ok(mut conn) = pool.get() {
                         let mut _guard:Option<MutexGuard<u64>> = None;
                         // take a write lock to prevent event writes
@@ -1217,6 +1230,78 @@ async fn cleanup_expired(
         }
     });
     Ok(())
+}
+
+/// Rows deleted per retention batch; the write lock is released between
+/// batches so a large backlog never blocks event writes for long.
+const RETENTION_BATCH_SIZE: usize = 5_000;
+
+/// Hard-delete events older than each kind's retention period, in batches.
+async fn purge_past_retention(
+    pool: &SqlitePool,
+    write_in_progress: &Arc<Mutex<u64>>,
+    retention: &[(u64, Duration)],
+) {
+    for &(kind, period) in retention {
+        let cutoff = unix_time().saturating_sub(period.as_secs());
+        let start = Instant::now();
+        let mut total = 0usize;
+        loop {
+            let mut conn = match pool.get() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    warn!("retention purge for kind {} could not get a connection: {:?}", kind, e);
+                    break;
+                }
+            };
+            let guard = write_in_progress.lock().await;
+            let res = tokio::task::spawn_blocking(move || {
+                delete_past_retention(&mut conn, kind, cutoff, RETENTION_BATCH_SIZE)
+            })
+            .await;
+            drop(guard);
+            match res {
+                Ok(Ok(count)) => {
+                    total += count;
+                    if count < RETENTION_BATCH_SIZE {
+                        break;
+                    }
+                }
+                other => {
+                    warn!("retention purge for kind {} failed: {:?}", kind, other);
+                    break;
+                }
+            }
+            // let queued writers take the lock before the next batch
+            tokio::task::yield_now().await;
+        }
+        if total > 0 {
+            info!(
+                "retention: removed {} kind {} events older than {}s in {:?}",
+                total,
+                kind,
+                period.as_secs(),
+                start.elapsed()
+            );
+        }
+    }
+}
+
+/// Delete up to `limit` events of `kind` created before `cutoff` (unix
+/// seconds). Tags go with them through `ON DELETE CASCADE`.
+pub fn delete_past_retention(
+    conn: &mut PooledConnection,
+    kind: u64,
+    cutoff: u64,
+    limit: usize,
+) -> Result<usize> {
+    let tx = conn.transaction()?;
+    let count = tx.execute(
+        "DELETE FROM event WHERE id IN (SELECT id FROM event WHERE kind=? AND created_at < ? LIMIT ?)",
+        params![kind, cutoff, limit],
+    )?;
+    tx.commit()?;
+    Ok(count)
 }
 
 /// Execute a query to delete all expired events
@@ -1350,4 +1435,66 @@ fn log_pool_stats(name: &str, pool: &SqlitePool) {
 fn _pool_at_capacity(pool: &SqlitePool) -> bool {
     let state: r2d2::State = pool.state();
     state.idle_connections == 0
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    fn test_conn() -> PooledConnection {
+        let manager = SqliteConnectionManager::memory().with_init(|c| c.execute_batch(STARTUP_SQL));
+        let pool: SqlitePool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
+        let mut conn = pool.get().unwrap();
+        upgrade_db(&mut conn).unwrap();
+        conn
+    }
+
+    fn event(n: u8, kind: u64, created_at: u64) -> Event {
+        let mut e = Event::simple_event();
+        e.id = format!("{:064x}", n);
+        e.pubkey = format!("{:064x}", 0xab);
+        e.kind = kind;
+        e.created_at = created_at;
+        e.tags = vec![vec!["p".to_string(), format!("{:064x}", 0xcd)]];
+        e
+    }
+
+    fn count(conn: &PooledConnection, sql: &str) -> usize {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn deletes_only_old_events_of_the_given_kind_with_their_tags() {
+        let mut conn = test_conn();
+        let cutoff = 1_000;
+        for e in [
+            event(1, 4, 100),   // old kind 4: deleted
+            event(2, 4, 999),   // old kind 4: deleted
+            event(3, 4, 1_000), // exactly at cutoff: kept
+            event(4, 4, 5_000), // new kind 4: kept
+            event(5, 1, 100),   // old, other kind: kept
+        ] {
+            assert_eq!(SqliteRepo::persist_event(&mut conn, &e).unwrap(), 1);
+        }
+        assert_eq!(count(&conn, "SELECT count(*) FROM tag"), 5);
+
+        assert_eq!(delete_past_retention(&mut conn, 4, cutoff, 5_000).unwrap(), 2);
+        assert_eq!(count(&conn, "SELECT count(*) FROM event"), 3);
+        assert_eq!(count(&conn, "SELECT count(*) FROM event WHERE kind=4 AND created_at < 1000"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM event WHERE kind=1"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM tag"), 3);
+    }
+
+    #[test]
+    fn deletes_in_batches_of_at_most_limit() {
+        let mut conn = test_conn();
+        for n in 1..=5 {
+            SqliteRepo::persist_event(&mut conn, &event(n, 4, 10)).unwrap();
+        }
+        assert_eq!(delete_past_retention(&mut conn, 4, 1_000, 2).unwrap(), 2);
+        assert_eq!(delete_past_retention(&mut conn, 4, 1_000, 2).unwrap(), 2);
+        assert_eq!(delete_past_retention(&mut conn, 4, 1_000, 2).unwrap(), 1);
+        assert_eq!(delete_past_retention(&mut conn, 4, 1_000, 2).unwrap(), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM event"), 0);
+    }
 }

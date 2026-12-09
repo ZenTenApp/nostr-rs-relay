@@ -34,6 +34,33 @@ pub struct Fee {
     unit: String,
 }
 
+/// NIP-11 event retention entry: events of `kinds` are kept for `time` seconds.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Retention {
+    pub kinds: Vec<u64>,
+    pub time: u64,
+}
+
+/// Group per-kind retention periods into NIP-11 entries, one per distinct time.
+fn retention_entries(policies: &[(u64, std::time::Duration)]) -> Option<Vec<Retention>> {
+    let mut entries: Vec<Retention> = Vec::new();
+    for (kind, period) in policies {
+        let time = period.as_secs();
+        match entries.iter_mut().find(|r| r.time == time) {
+            Some(entry) => entry.kinds.push(*kind),
+            None => entries.push(Retention {
+                kinds: vec![*kind],
+                time,
+            }),
+        }
+    }
+    if entries.is_empty() {
+        None
+    } else {
+        Some(entries)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[allow(unused)]
 pub struct RelayInfo {
@@ -61,6 +88,8 @@ pub struct RelayInfo {
     pub payment_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fees: Option<Fees>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention: Option<Vec<Retention>>,
 }
 
 /// Convert an Info configuration into public Relay Info
@@ -72,6 +101,8 @@ impl From<Settings> for RelayInfo {
             supported_nips.push(42);
             supported_nips.sort();
         }
+
+        let retention = retention_entries(&c.kind_filters.retention_policies());
 
         let i = c.info;
         let p = c.pay_to_relay;
@@ -136,6 +167,31 @@ impl From<Settings> for RelayInfo {
             payment_url,
             fees,
             icon: i.relay_icon,
+            retention,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn retention_entries_group_kinds_by_time() {
+        let day = 86_400;
+        let policies = vec![
+            (1, Duration::from_secs(7 * day)),
+            (4, Duration::from_secs(30 * day)),
+            (14, Duration::from_secs(30 * day)),
+        ];
+        assert_eq!(
+            retention_entries(&policies),
+            Some(vec![
+                Retention { kinds: vec![1], time: 7 * day },
+                Retention { kinds: vec![4, 14], time: 30 * day },
+            ])
+        );
+        assert_eq!(retention_entries(&[]), None);
     }
 }

@@ -52,7 +52,16 @@ pub const DB_FILE: &str = "nostr.db";
 pub async fn build_repo(settings: &Settings, metrics: NostrMetrics) -> Arc<dyn NostrRepo> {
     match settings.database.engine.as_str() {
         "sqlite" => Arc::new(build_sqlite_pool(settings, metrics).await),
-        "postgres" => Arc::new(build_postgres_pool(settings, metrics).await),
+        "postgres" => {
+            let retention = settings.kind_filters.retention_policies();
+            if !retention.is_empty() {
+                warn!(
+                    "kind retention (expiration) is configured for kinds {:?}, but old events are only purged on sqlite; postgres will hide them on read but not delete them",
+                    retention.iter().map(|(k, _)| *k).collect::<Vec<_>>()
+                );
+            }
+            Arc::new(build_postgres_pool(settings, metrics).await)
+        }
         _ => panic!("Unknown database engine"),
     }
 }
