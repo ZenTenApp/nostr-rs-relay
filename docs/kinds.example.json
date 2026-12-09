@@ -3,7 +3,7 @@
     "whitelist": [4]
   },
   "4": {
-    "description": "Private kind-4 DMs: privileged, expiring, authenticated, rate-limited",
+    "description": "Private kind-4 DMs: privileged, authenticated, rate-limited, deleted after 30 days",
 
     "write": { "allow": "*" },
 
@@ -15,13 +15,9 @@
     "require_auth": true,
 
     "max_size": "4KB",
-    "max_expiration": "75h",
+    "expiration": "30d",
 
     "p_tag": "hex",
-    "required_tags": ["expiration", "client"],
-    "tag_patterns": {
-      "client": "^[a-zA-Z0-9._-]{1,64}$"
-    },
 
     "rate_limits": [
       { "limit": 100,  "window": "1h", "scope": "npub" },

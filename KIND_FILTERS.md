@@ -155,7 +155,7 @@ Each kind number (as a string) can have its own configuration section:
 - **`write`** (optional) - Write access configuration
 - **`read`** (optional) - Read access configuration
 - **`max_size`** (optional) - Maximum event size (see Max Size section)
-- **`expiration`** (optional) - Server-side TTL; rejects events already past this age (see Expiration section)
+- **`expiration`** (optional) - Per-kind retention period; events older than this are hidden, rejected on publish, and deleted (see Expiration section)
 - **`max_expiration`** (optional) - Maximum allowed NIP-40 expiration window; rejects events whose `expiration` tag is set too far in the future (see Max Expiration section)
 - **`rate_limit`** (optional) - Rate limiting (see Rate Limiting section)
 - **`require_auth`** (optional) - If `true`, NIP-42 authentication is required to publish (see Authenticated Writes section)
@@ -166,9 +166,9 @@ Each kind number (as a string) can have its own configuration section:
 - **`required_tags`** (optional) - List of tag names that must be present (see Tag Requirements section)
 - **`tag_patterns`** (optional) - Map of required tag names to regular expressions for their values (see Tag Patterns section)
 
-## Expiration
+## Expiration (retention)
 
-Events can be automatically expired (deleted) after a specified duration. This helps manage storage and enforce time-based access policies.
+Events of a kind can be deleted automatically a set time after their `created_at`. This is the relay-side retention policy: clients don't need to add a NIP-40 `expiration` tag, and the relay still removes old data.
 
 **Format:** Duration string or `"never"`
 
@@ -181,7 +181,15 @@ Examples:
 - `"7d"` - Expire after 7 days
 - `"30 days"` - Expire after 30 days
 
-The configured `expiration` is a **server-side TTL**: the event is computed to expire at `created_at + expiration` and is rejected at publish time if that time has already passed, and excluded from read results once it has. Separately, an event's NIP-40 `expiration` tag value is honored on the read path too: an event whose `expiration` tag has passed is excluded from queries/delivery in addition to being filtered out by the stored `expires_at` column, so read results never include an expired event.
+The configured `expiration` is a **server-side TTL**: an event expires at `created_at + expiration`. Once that time has passed:
+
+- **Publish:** the event is rejected (`blocked: event has expired`, error key `expired`).
+- **Read:** it's excluded from query results and live subscriptions straight away.
+- **Storage:** it's **hard-deleted** (with its tags) by a background sweep that runs every 10 minutes, in batches of 5,000 rows, so a large backlog never blocks writes for long. Deletion currently only happens on the SQLite engine; on Postgres, a startup warning is logged and events are only hidden.
+
+Kinds with no `expiration` (or `"never"`) are kept indefinitely. The value is parsed strictly: an unparseable or zero duration (for example `"30 dayz"`) is a startup error, and the relay refuses to start rather than silently keeping data forever. Configured periods are advertised in the NIP-11 relay information document as `retention: [{"kinds": [...], "time": <seconds>}]`.
+
+If an event also has a NIP-40 `expiration` tag, whichever comes first wins: a shorter tag is honored, and a longer one is cut off by the retention period. Separately, an event's NIP-40 `expiration` tag value is honored on the read path too: an event whose `expiration` tag has passed is excluded from queries/delivery in addition to being filtered out by the stored `expires_at` column, so read results never include an expired event.
 
 ```json
 {
@@ -339,8 +347,8 @@ nip42_auth = true
 ## Tag Restrictions
 
 Limit the number of tags and the size of tag names/values for a kind.
-A value of `0` disables that dimension. This also caps the size of the
-required `expiration` and `client` tags.
+A value of `0` disables that dimension. This also caps the size of any
+required tags.
 
 **Fields:**
 
@@ -429,8 +437,8 @@ whose keys are tag names and whose values are regex strings:
 Each configured tag is required to be present with a value. If the event has
 multiple occurrences of that tag, the first value of **every occurrence** must
 match. Use `^` and `$` when the entire value must conform; otherwise regex
-matching may succeed on a substring. Invalid regexes prevent the kind-filter
-configuration from loading.
+matching may succeed on a substring. An invalid regex (like any other error in
+`kinds.json`) stops the relay from starting.
 
 A mismatch is rejected as
 `invalid: tag d value does not match configured pattern`.
@@ -483,7 +491,7 @@ denials for that section. Placeholders: `{kind}`, `{tag}`, `{size}`, `{limit}`,
       "auth_required": "auth-required: authentication required to publish this kind",
       "max_size": "blocked: event exceeds size limit ({size} > {limit})",
       "missing_tag": "invalid: missing required tag: {tag}",
-      "expiration": "blocked: expiration exceeds max_expiry_duration",
+      "expired": "blocked: event is older than this relay's 30-day retention for DMs",
       "rate_limited": "rate-limited: rate limit exceeded for this kind"
     }
   }
