@@ -31,7 +31,7 @@ fn write_kind_config() -> Result<std::path::PathBuf> {
         "max_expiration": "75h",
         "p_tag": "hex",
         "required_tags": ["expiration", "client"],
-        "tag_patterns": { "client": "^[a-z-]+$" },
+        "tag_patterns": { "client": "^[a-z0-9-]+$" },
         "tag_limits": { "max_tags": 32, "max_tag_name_chars": 32, "max_tag_value_chars": 128 },
         "rate_limits": [
           { "limit": 100, "window": "1h", "scope": "npub" },
