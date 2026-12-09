@@ -664,8 +664,20 @@ if [[ ! -f "$cert" ]]; then
     certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos -m "$CERTBOT_EMAIL" --redirect
     systemctl reload nginx
     echo "TLS certificate obtained."
+elif ! grep -q 'ssl_certificate' "$site"; then
+    # The cert exists but this site does not use it (e.g. TLS lived in a
+    # site we replaced). Attach it without requesting a new certificate.
+    certbot install --nginx --cert-name "$DOMAIN" -d "$DOMAIN" --non-interactive --redirect
+    systemctl reload nginx
+    echo "Installed existing TLS certificate into $site."
 else
     echo "Keeping existing TLS certificate: $cert"
+fi
+
+# Fail the deploy if nothing ends up serving HTTPS.
+if ! ss -ltn | grep -qE ':443\s'; then
+    echo "nginx is not listening on 443; wss://${DOMAIN}/ will not work." >&2
+    exit 1
 fi
 REMOTE
     ok "  nginx/TLS requirements are present."
